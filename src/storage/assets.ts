@@ -1,15 +1,16 @@
 import type { TLAssetStore } from '@tldraw/editor'
 import { db } from './db'
+import { ASSET_PREFIX, assetNameFromSrc } from './asset-ref'
+import { ensureAssetBlob } from './sync'
 
 // Собственное хранилище картинок для tldraw.
 // Картинки сжимаются в WebP (макс. сторона 2000 px, качество 0.8),
 // хэшируются SHA-256 и хранятся в IndexedDB. Ссылка вида asset:<имя>.
-// Скачивание из GitHub добавляется на этапе 2c.
+// Если blob'а нет локально, `resolve` скачивает его из GitHub (см. ensureAssetBlob).
 
 const MAX_SIZE = 10 * 1024 * 1024 // 10 МБ
 const MAX_SIDE = 2000
 const QUALITY = 0.8
-const PREFIX = 'asset:'
 
 // Кэш blob-ссылок, чтобы не создавать новые при каждом resolve.
 const urlCache = new Map<string, string>()
@@ -66,21 +67,21 @@ export const assetStore: TLAssetStore = {
     const name = `${hash.slice(0, 16)}.webp`
 
     await db.assets.put({ name, blob: compressed, pushed: false })
-    return { src: PREFIX + name }
+    return { src: ASSET_PREFIX + name }
   },
 
   async resolve(asset) {
-    const src = asset.props.src
-    if (typeof src !== 'string' || !src.startsWith(PREFIX)) return null
+    const name = assetNameFromSrc(asset.props.src)
+    if (!name) return null
 
-    const name = src.slice(PREFIX.length)
     const cached = urlCache.get(name)
     if (cached) return cached
 
-    const record = await db.assets.get(name)
-    if (!record) return null
+    // Локально картинки может не быть: её могли добавить на другом устройстве.
+    const blob = await ensureAssetBlob(name)
+    if (!blob) return null
 
-    const url = URL.createObjectURL(record.blob)
+    const url = URL.createObjectURL(blob)
     urlCache.set(name, url)
     return url
   },

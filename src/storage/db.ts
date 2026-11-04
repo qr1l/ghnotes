@@ -1,7 +1,8 @@
 import Dexie, { type EntityTable } from 'dexie'
 
 // Локальное хранилище конспектов и картинок на Dexie (IndexedDB).
-// Всё работает без интернета; синхронизация с GitHub добавляется на этапе 2c.
+// Всё работает без интернета; GitHub используется только как транспорт
+// для синхронизации (см. src/storage/sync.ts).
 
 export interface TopicRecord {
   // Название темы — первичный ключ.
@@ -59,12 +60,23 @@ export interface PendingDeleteRecord {
   createdAt: string
 }
 
+// Индекс картинок из GitHub: имя файла → путь в репозитории.
+// Нужен, чтобы `resolve` мог скачать картинку, которой нет локально,
+// не зная, к какому конспекту она относится.
+export interface RemoteAssetRecord {
+  // Имя файла: первые 16 символов SHA-256 + ".webp".
+  name: string
+  // Путь вида "<тема>/<конспект>/assets/<имя>".
+  path: string
+}
+
 class NotesDB extends Dexie {
   topics!: EntityTable<TopicRecord, 'name'>
   notes!: EntityTable<NoteRecord, 'path'>
   assets!: EntityTable<AssetRecord, 'name'>
   remoteNotes!: EntityTable<RemoteNoteRecord, 'path'>
   pendingDeletes!: EntityTable<PendingDeleteRecord, 'path'>
+  remoteAssets!: EntityTable<RemoteAssetRecord, 'name'>
 
   constructor() {
     super('ghnotes')
@@ -83,6 +95,15 @@ class NotesDB extends Dexie {
       assets: 'name',
       remoteNotes: 'path, topic',
       pendingDeletes: 'path'
+    })
+    // v4: индекс картинок из GitHub, чтобы resolve мог дотянуть недостающий blob.
+    this.version(4).stores({
+      topics: 'name, createdAt',
+      notes: 'path, topic, updatedAt',
+      assets: 'name',
+      remoteNotes: 'path, topic',
+      pendingDeletes: 'path',
+      remoteAssets: 'name, path'
     })
   }
 }

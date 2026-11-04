@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { db, type NoteRecord, type RemoteNoteRecord } from '../storage/db'
+import { db, type NoteRecord } from '../storage/db'
 import { buildNotePath, navigate } from '../router'
 import { buildSignature } from '../version'
 import { loadSettings } from '../settings'
@@ -9,6 +9,7 @@ import {
   deleteTopicRemote,
   fetchRemoteList,
   processPendingDeletes,
+  subscribeSync,
   type SyncStatus
 } from '../storage/sync'
 
@@ -45,9 +46,17 @@ export function ListPage() {
   const [selectedTopic, setSelectedTopic] = useState<string | null>(null)
   const [dialog, setDialog] = useState<DialogState>({ kind: 'none' })
   const [inputValue, setInputValue] = useState('')
-  const [syncStatus, setSyncStatus] = useState<SyncStatus | 'no-connection'>('synced')
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('synced')
   const [syncError, setSyncError] = useState<string | null>(null)
   const [truncatedWarning, setTruncatedWarning] = useState(false)
+
+  // Реальный статус операций записи (push/удаление) приходит из модуля sync.
+  useEffect(() => {
+    return subscribeSync((event) => {
+      setSyncStatus(event.status)
+      if (event.message) setSyncError(event.message)
+    })
+  }, [])
 
   const refresh = useCallback(async () => {
     const allNotes = await db.notes.toArray()
@@ -92,14 +101,41 @@ export function ListPage() {
     void (async () => {
       try {
         const remote = await fetchRemoteList(settings)
-        await cacheRemoteList(remote.notes)
+        await cacheRemoteList(remote.notes, remote.assets)
 
-        // Удалённые конспекты (которых нет на GitHub и у которых нет dirty) — убираем
-        const remotePaths = new Set(remote.notes.map((n) => `${n.topic}/${n.title}`))
-        const localAll = await db.notes.toArray()
-        for (const local of localAll) {
-          if (!remotePaths.has(local.path) && !local.dirty) {
-            await db.notes.delete(local.path)
+        // Удалённые конспекты (которых нет на GitHub и у которых нет dirty) — убираем.
+        // Если список пришёл усечённым (truncated), он неполный: чистить по нему нельзя,
+        // иначе локальные конспекты пропадут из-за отсутствия в ответе.
+        if (!remote.truncated) {
+          const localAll = await db.notes.toArray()
+          const remotePaths = new Set(remote.notes.map((n) => `${n.topic}/${n.title}`))
+          const localPaths = new Set(localAll.map((note) => note.path))
+
+          for (const local of localAll) {
+            if (!remotePaths.has(local.path) && !local.dirty) {
+              await db.notes.delete(local.path)
+            }
+          }
+
+          // Конспекты, которые есть только в GitHub (новое устройство), показываем
+          // в списке заготовками: содержимое скачается при открытии. Без этого
+          // список на новом устройстве оставался пустым.
+          const pending = new Set((await db.pendingDeletes.toArray()).map((item) => item.path))
+          const now = new Date().toISOString()
+          for (const item of remote.notes) {
+            const path = `${item.topic}/${item.title}`
+            if (localPaths.has(path) || pending.has(path)) continue
+            await db.notes.put({
+              path,
+              topic: item.topic,
+              title: item.title,
+              data: { format: 1, title: item.title, createdAt: now, updatedAt: now, snapshot: {} },
+              session: {},
+              // baseSha намеренно null: при открытии конспект скачается из GitHub.
+              baseSha: null,
+              dirty: false,
+              updatedAt: now
+            })
           }
         }
 
@@ -119,8 +155,7 @@ export function ListPage() {
 
     // При появлении сети — повторить синхронизацию
     const onOnline = () => {
-      void processPendingDeletes(settings)
-      void refresh()
+      void processPendingDeletes(settings).then(() => refresh())
     }
     window.addEventListener('online', onOnline)
     return () => window.removeEventListener('online', onOnline)
@@ -189,12 +224,11 @@ export function ListPage() {
     // 2. Локальное удаление
     await db.notes.delete(note.path)
 
-    // 3. Попытка удалить на GitHub через общую очередь записи
+    // 3. Попытка удалить на GitHub через общую очередь записи.
+    // Статус в шапке обновляет само sync (события подписки).
     const settings = loadSettings()
     if (settings.token) {
-      setSyncStatus('syncing')
-      const ok = await deleteNoteRemote(settings, note.topic, note.title)
-      setSyncStatus(ok ? 'synced' : 'offline')
+      await deleteNoteRemote(settings, note.topic, note.title)
     }
     await refresh()
   }
@@ -217,18 +251,10 @@ export function ListPage() {
     // 3. Попытка удалить на GitHub через общую очередь записи
     const settings = loadSettings()
     if (settings.token) {
-      setSyncStatus('syncing')
-      const ok = await deleteTopicRemote(settings, topic.name)
-      setSyncStatus(ok ? 'synced' : 'offline')
+      await deleteTopicRemote(settings, topic.name)
     }
     if (selectedTopic === topic.name) setSelectedTopic(null)
     await refresh()
-
-    // 6. Если у темы не осталось конспектов — удалить пустую локальную тему
-    const remaining = await db.notes.where('topic').equals(topic.name).count()
-    if (remaining === 0) {
-      await db.topics.delete(topic.name)
-    }
   }
 
   const openDialog = (kind: DialogState['kind'], topic?: string) => {

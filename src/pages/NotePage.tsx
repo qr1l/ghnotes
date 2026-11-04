@@ -5,7 +5,8 @@ import { db } from '../storage/db'
 import { assetStore } from '../storage/assets'
 import { navigate } from '../router'
 import { loadSettings } from '../settings'
-import { requestPush, syncOnOpen, type SyncStatus } from '../storage/sync'
+import { requestPush, subscribeSync, syncOnOpen, type SyncStatus } from '../storage/sync'
+import { ASSET_PREFIX, LEGACY_ASSET_PREFIX, isAssetRecord } from '../storage/asset-ref'
 
 type TldrawEditor = Parameters<NonNullable<ComponentProps<typeof Tldraw>['onMount']>>[0]
 
@@ -17,6 +18,10 @@ const assetUrls = getAssetUrlsByImport()
 // (локально в файле .env.local, на GitHub в Settings → Variables).
 // В режим разработки (localhost) ключ не нужен.
 const licenseKey = import.meta.env.VITE_TLDRAW_LICENSE_KEY
+
+// Локальное сохранение — через 1 с после правки, отправка на GitHub — через 10 с.
+const SAVE_DELAY_MS = 1000
+const PUSH_DELAY_MS = 10000
 
 interface NotePageProps {
   topic: string
@@ -50,24 +55,21 @@ function migrateSnapshotDocument(document: unknown): unknown {
 
   const migrated: Record<string, unknown> = {}
   for (const [id, record] of Object.entries(store)) {
-    const r = record as Record<string, unknown>
-    const props = r?.props as Record<string, unknown> | undefined
-    if (r?.type === 'asset' && props?.type === 'image') {
-      const src = props.src
-      if (typeof src === 'string' && src.startsWith('ghasset:')) {
-        migrated[id] = {
-          ...r,
-          props: { ...props, src: 'asset:' + src.slice('ghasset:'.length) }
-        }
-        continue
+    const r = record as { props?: Record<string, unknown> }
+    const props = r?.props
+    if (isAssetRecord(record) && typeof props?.src === 'string' && props.src.startsWith(LEGACY_ASSET_PREFIX)) {
+      migrated[id] = {
+        ...r,
+        props: { ...props, src: ASSET_PREFIX + props.src.slice(LEGACY_ASSET_PREFIX.length) }
       }
+      continue
     }
     migrated[id] = record
   }
   return { ...d, store: migrated }
 }
 
-function statusLabel(status: SyncStatus | 'saving' | 'saved'): string {
+function statusLabel(status: SyncStatus): string {
   switch (status) {
     case 'synced': return 'Синхронизировано'
     case 'pending': return 'Не отправлено'
@@ -75,22 +77,78 @@ function statusLabel(status: SyncStatus | 'saving' | 'saved'): string {
     case 'offline': return 'Офлайн'
     case 'error': return 'Ошибка'
     case 'no-connection': return 'Нет подключения'
-    case 'saving': return 'Сохранение…'
-    case 'saved': return 'Сохранено'
   }
 }
 
 export function NotePage({ topic, note }: NotePageProps) {
   const path = `${topic}/${note}`
-  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved')
-  const [syncStatus, setSyncStatus] = useState<SyncStatus | 'no-connection'>('synced')
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('synced')
   const [syncError, setSyncError] = useState<string | null>(null)
+  const [errorDismissed, setErrorDismissed] = useState(false)
   const [initialSnapshot, setInitialSnapshot] = useState<{ document?: unknown; session?: unknown } | null>(null)
   const [loadError, setLoadError] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
   const [conflictMessage, setConflictMessage] = useState<string | null>(null)
   const saveTimeout = useRef<number | undefined>(undefined)
-  const syncTimeout = useRef<number | undefined>(undefined)
+  const pushTimeout = useRef<number | undefined>(undefined)
+  const editorRef = useRef<TldrawEditor | null>(null)
+  const pendingSave = useRef(false)
   const cancelled = useRef(false)
+
+  // Статус синхронизации приходит из модуля sync: push и удаление
+  // больше не «молчат», ошибку видно в шапке и в плашке.
+  useEffect(() => {
+    return subscribeSync((event) => {
+      if (event.path && event.path !== path) return
+      setSyncStatus(event.status)
+      setSyncError(event.message ?? null)
+      setErrorDismissed(false)
+    })
+  }, [path])
+
+  // Сохранить снимок холста в Dexie. Вызывается по таймеру и при уходе с экрана.
+  const saveSnapshot = async (editor: TldrawEditor): Promise<void> => {
+    pendingSave.current = false
+    try {
+      const snapshot = editor.getSnapshot()
+      const now = new Date().toISOString()
+      const existing = await db.notes.get(path)
+      if (!existing) return
+      await db.notes.update(path, {
+        data: {
+          format: 1,
+          title: note,
+          createdAt: existing.data.createdAt ?? now,
+          updatedAt: now,
+          snapshot: snapshot.document
+        },
+        session: snapshot.session,
+        dirty: true,
+        updatedAt: now
+      })
+    } catch (error) {
+      console.error('[db] не удалось сохранить конспект', error)
+      if (!cancelled.current) {
+        setSyncStatus('error')
+        setSyncError('Не удалось сохранить конспект в браузере')
+      }
+    }
+  }
+
+  // Сохранить несохранённое немедленно (перед отправкой или закрытием экрана).
+  const flushSave = (): Promise<void> => {
+    const editor = editorRef.current
+    const wasPending = pendingSave.current
+    window.clearTimeout(saveTimeout.current)
+    window.clearTimeout(pushTimeout.current)
+    if (!editor || !wasPending) return Promise.resolve()
+    return saveSnapshot(editor)
+  }
+
+  // Сразу сохранить и отправить (скрытие вкладки, online, закрытие экрана).
+  const saveAndPush = (): void => {
+    void flushSave().then(() => requestPush(path))
+  }
 
   // Загрузка существующего конспекта из Dexie + синхронизация при открытии.
   useEffect(() => {
@@ -100,9 +158,12 @@ export function NotePage({ topic, note }: NotePageProps) {
         let record = await db.notes.get(path)
         if (cancelled.current) return
 
-        // Если записи нет локально — создаём пустую
+        // Если записи нет локально — создаём заготовку.
+        // Если конспект уже есть на GitHub (например, открыт на новом устройстве),
+        // заготовка не считается правкой: иначе получилась бы ложная «копия».
         if (!record) {
           const now = new Date().toISOString()
+          const remote = await db.remoteNotes.get(path)
           record = {
             path,
             topic,
@@ -110,47 +171,48 @@ export function NotePage({ topic, note }: NotePageProps) {
             data: { format: 1, title: note, createdAt: now, updatedAt: now, snapshot: {} },
             session: {},
             baseSha: null,
-            dirty: true,
+            dirty: !remote,
             updatedAt: now
           }
           await db.notes.add(record)
         }
 
-        // Синхронизация с GitHub при открытии (pull/push/конфликт)
+        // Синхронизация с GitHub при открытии (pull/push/конфликт).
         const settings = loadSettings()
         if (settings.token && navigator.onLine) {
           setSyncStatus('syncing')
-          const result = await syncOnOpen(settings, record, (copyTitle) => {
+          await syncOnOpen(settings, record, (copyTitle) => {
             setConflictMessage(`Создана копия: «${copyTitle}»`)
           })
-          if (!cancelled.current && result) {
-            const data = JSON.parse(result.data) as typeof record.data
-            await db.notes.update(path, {
-              data,
-              baseSha: result.sha,
-              dirty: false,
-              updatedAt: new Date().toISOString()
-            })
-          }
+          // syncOnOpen сам записывает скачанные данные и baseSha.
           if (!cancelled.current) setSyncStatus('synced')
         } else if (!settings.token) {
           if (!cancelled.current) setSyncStatus('no-connection')
+        } else if (!cancelled.current) {
+          setSyncStatus('offline')
         }
 
-        // Загрузка снимка в Tldraw
+        // Загрузка снимка в Tldraw. Берём актуальную запись: её мог обновить pull.
         const current = await db.notes.get(path)
         if (!cancelled.current && current) {
-          const document = current.data.snapshot
+          const snapshotDocument = current.data.snapshot
           const session = current.session
 
-          if (isValidDocumentSnapshot(document)) {
-            const snapshot: Record<string, unknown> = { document: migrateSnapshotDocument(document) }
+          if (isValidDocumentSnapshot(snapshotDocument)) {
+            const snapshot: Record<string, unknown> = {
+              document: migrateSnapshotDocument(snapshotDocument)
+            }
             if (isValidSession(session)) {
               snapshot.session = session
             }
             setInitialSnapshot(snapshot)
           } else {
             setInitialSnapshot(null)
+            // Заготовка из списка (конспект есть только в GitHub), а скачать не вышло.
+            const remote = await db.remoteNotes.get(path)
+            if (!cancelled.current && remote && !navigator.onLine) {
+              setNotice('Конспект ещё не скачан с GitHub: нет подключения к интернету')
+            }
           }
         }
       } catch (error) {
@@ -161,27 +223,11 @@ export function NotePage({ topic, note }: NotePageProps) {
       }
     })()
 
-    // Автосохранение + отправка на GitHub через 10 секунд после последней правки
-    // и при скрытии вкладки / появлении сети / закрытии страницы — всё через requestPush
-    const doSync = () => {
-      window.clearTimeout(syncTimeout.current)
-      syncTimeout.current = window.setTimeout(() => {
-        if (!cancelled.current) requestPush(path)
-      }, 10000)
-    }
-
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        window.clearTimeout(syncTimeout.current)
-        if (!cancelled.current) requestPush(path)
-      }
+      if (document.visibilityState === 'hidden') saveAndPush()
     }
-    const onOnline = () => {
-      if (!cancelled.current) requestPush(path)
-    }
-    const onPageHide = () => {
-      if (!cancelled.current) requestPush(path)
-    }
+    const onOnline = () => saveAndPush()
+    const onPageHide = () => saveAndPush()
 
     document.addEventListener('visibilitychange', onVisibilityChange)
     window.addEventListener('online', onOnline)
@@ -189,28 +235,36 @@ export function NotePage({ topic, note }: NotePageProps) {
 
     return () => {
       cancelled.current = true
-      window.clearTimeout(saveTimeout.current)
-      window.clearTimeout(syncTimeout.current)
       document.removeEventListener('visibilitychange', onVisibilityChange)
       window.removeEventListener('online', onOnline)
       window.removeEventListener('pagehide', onPageHide)
+      // Уходим с экрана: не теряем последнюю правку и отправляем её.
+      saveAndPush()
     }
   }, [path, topic, note])
 
-  // Автосохранение: при правках сохраняем снапшот в Dexie с задержкой 1 секунда.
+  // Автосохранение (1 с) и отправка (10 с) после последней правки.
   // Подписываемся только на пользовательские изменения документа.
   const onMount = (editor: TldrawEditor) => {
+    editorRef.current = editor
+
     if (initialSnapshot?.session && isValidSession(initialSnapshot.session)) {
       editor.loadSnapshot({ session: initialSnapshot.session as never })
     }
 
     const unsubscribe = editor.store.listen(
       () => {
-        setSaveStatus('saving')
+        pendingSave.current = true
+
         window.clearTimeout(saveTimeout.current)
         saveTimeout.current = window.setTimeout(() => {
           void saveSnapshot(editor)
-        }, 1000)
+        }, SAVE_DELAY_MS)
+
+        window.clearTimeout(pushTimeout.current)
+        pushTimeout.current = window.setTimeout(() => {
+          void flushSave().then(() => requestPush(path))
+        }, PUSH_DELAY_MS)
       },
       { source: 'user', scope: 'document' }
     )
@@ -218,38 +272,12 @@ export function NotePage({ topic, note }: NotePageProps) {
     return () => {
       unsubscribe()
       window.clearTimeout(saveTimeout.current)
-    }
-  }
-
-  const saveSnapshot = async (editor: TldrawEditor) => {
-    try {
-      const snapshot = editor.getSnapshot()
-      const now = new Date().toISOString()
-      const existing = await db.notes.get(path)
-      await db.notes.update(path, {
-        data: {
-          format: 1,
-          title: note,
-          createdAt: existing?.data.createdAt ?? now,
-          updatedAt: now,
-          snapshot: snapshot.document
-        },
-        session: snapshot.session,
-        dirty: true,
-        updatedAt: now
-      })
-      setSaveStatus('saved')
-
-      // Запускаем push через единую очередь
-      requestPush(path)
-    } catch (error) {
-      console.error('[db] не удалось сохранить конспект', error)
-      setSaveStatus('error')
+      window.clearTimeout(pushTimeout.current)
     }
   }
 
   const doSync = () => {
-    requestPush(path)
+    saveAndPush()
   }
 
   return (
@@ -267,6 +295,9 @@ export function NotePage({ topic, note }: NotePageProps) {
         <span
           className={`sync-indicator sync-${syncStatus === 'syncing' ? 'syncing' : syncStatus === 'synced' ? 'saved' : syncStatus === 'offline' ? 'offline' : syncStatus === 'error' ? 'error' : syncStatus === 'pending' ? 'pending' : 'no-connection'}`}
           title={syncError ?? undefined}
+          onClick={() => {
+            if (syncStatus === 'no-connection') navigate('/settings')
+          }}
         >
           {statusLabel(syncStatus)}
         </span>
@@ -279,16 +310,25 @@ export function NotePage({ topic, note }: NotePageProps) {
           assets={assetStore}
           onMount={onMount}
         />
-        {loadError && (
-          <div className="load-error-warning">
-            Не удалось прочитать сохранённые данные заметки
-          </div>
-        )}
-        {conflictMessage && (
-          <div className="load-error-warning">
-            {conflictMessage}
-          </div>
-        )}
+        <div className="banner-stack">
+          {loadError && (
+            <div className="load-error-warning">Не удалось прочитать сохранённые данные заметки</div>
+          )}
+          {notice && <div className="load-error-warning">{notice}</div>}
+          {syncStatus === 'error' && syncError && !errorDismissed && (
+            <div className="load-error-warning">
+              <span>{syncError}</span>
+              <button
+                type="button"
+                className="button button-secondary button-small"
+                onClick={() => setErrorDismissed(true)}
+              >
+                Скрыть
+              </button>
+            </div>
+          )}
+          {conflictMessage && <div className="load-error-warning">{conflictMessage}</div>}
+        </div>
       </div>
     </div>
   )

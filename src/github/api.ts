@@ -171,6 +171,17 @@ export async function getTreeRecursive(
   return requestJson<GitHubTree>(`${API_BASE}/repos/${owner}/${repo}/git/trees/${sha}?recursive=1`, token)
 }
 
+// Один уровень дерева — нужен, чтобы спуститься по папкам
+// и не запрашивать рекурсивно всё дерево большого репозитория.
+export async function getTree(
+  token: string,
+  owner: string,
+  repo: string,
+  sha: string
+): Promise<GitHubTree> {
+  return requestJson<GitHubTree>(`${API_BASE}/repos/${owner}/${repo}/git/trees/${sha}`, token)
+}
+
 // Скачивает файл по пути через contents API. Заголовок raw позволяет
 // получить содержимое целиком, в том числе для файлов больше 1 МБ.
 export async function getFileRaw(
@@ -233,14 +244,6 @@ export async function createTree(
     method: 'POST',
     body: JSON.stringify({ base_tree: baseTree, tree })
   })
-}
-
-export interface GitHubCommit {
-  sha: string
-  message: string
-  tree: {
-    sha: string
-  }
 }
 
 export async function createCommit(
