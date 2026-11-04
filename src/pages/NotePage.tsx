@@ -7,6 +7,7 @@ import { navigate } from '../router'
 import { loadSettings } from '../settings'
 import { requestPush, subscribeSync, syncOnOpen, type SyncStatus } from '../storage/sync'
 import { ASSET_PREFIX, LEGACY_ASSET_PREFIX, isAssetRecord } from '../storage/asset-ref'
+import { loadThemeMode } from '../theme'
 
 type TldrawEditor = Parameters<NonNullable<ComponentProps<typeof Tldraw>['onMount']>>[0]
 
@@ -248,6 +249,14 @@ export function NotePage({ topic, note }: NotePageProps) {
   const onMount = (editor: TldrawEditor) => {
     editorRef.current = editor
 
+    // Холст tldraw следует за темой приложения, а не только за системной.
+    try {
+      const mode = loadThemeMode()
+      editor.user.updateUserPreferences({ colorScheme: mode === 'system' ? 'system' : mode })
+    } catch (error) {
+      console.error('[theme] не удалось применить тему к холсту', error)
+    }
+
     if (initialSnapshot?.session && isValidSession(initialSnapshot.session)) {
       editor.loadSnapshot({ session: initialSnapshot.session as never })
     }
@@ -286,9 +295,10 @@ export function NotePage({ topic, note }: NotePageProps) {
         <button type="button" className="button button-secondary" onClick={() => navigate('/')}>
           ← Назад
         </button>
-        <h1 className="topbar-title">
-          {topic} / {note}
-        </h1>
+        <div className="topbar-heading">
+          <span className="eyebrow">{topic}</span>
+          <h1 className="topbar-title">{note}</h1>
+        </div>
         <button type="button" className="button button-secondary" onClick={doSync}>
           Синхронизировать
         </button>

@@ -3,10 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
-    <meta name="theme-color" content="#2f5fd0" />
+    <meta name="theme-color" content="#f4f6f9" />
     <link rel="icon" type="image/svg+xml" href="/ghnotes/icon.svg" />
     <link rel="apple-touch-icon" href="/ghnotes/icon-192.png" />
     <title>Notes</title>
+    <script>
+      // Тема ставится до первой отрисовки, чтобы не было вспышки светлого фона.
+      try {
+        var mode = localStorage.getItem('ghnotes:theme') || 'system'
+        var dark = mode === 'dark' || (mode === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)
+        document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+      } catch (error) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -30,6 +30,15 @@ function uniqueName(name: string, existing: string[]): string {
   return `${base} (${counter})`
 }
 
+// Русское склонение: 1 конспект, 2 конспекта, 5 конспектов.
+function plural(count: number, one: string, few: string, many: string): string {
+  const mod10 = count % 10
+  const mod100 = count % 100
+  if (mod10 === 1 && mod100 !== 11) return one
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few
+  return many
+}
+
 type DialogState =
   | { kind: 'none' }
   | { kind: 'new-topic' }
@@ -276,7 +285,10 @@ export function ListPage() {
             ← Назад
           </button>
         )}
-        <h1>{selectedTopic ?? 'Конспекты'}</h1>
+        <div className="topbar-heading">
+          <span className="eyebrow">{selectedTopic ? 'тема' : 'библиотека'}</span>
+          <h1>{selectedTopic ?? 'Конспекты'}</h1>
+        </div>
         <span
           className={`sync-indicator sync-${syncStatus === 'syncing' ? 'syncing' : syncStatus === 'synced' ? 'saved' : syncStatus === 'offline' ? 'offline' : syncStatus === 'error' ? 'error' : syncStatus === 'pending' ? 'pending' : 'no-connection'}`}
           title={syncError ?? undefined}
@@ -289,7 +301,7 @@ export function ListPage() {
            syncStatus === 'error' ? 'Ошибка' :
            syncStatus === 'pending' ? 'Не отправлено' : ''}
         </span>
-        <button type="button" className="button" onClick={() => navigate('/settings')}>
+        <button type="button" className="button button-secondary" onClick={() => navigate('/settings')}>
           Настройки
         </button>
       </header>
@@ -310,12 +322,26 @@ export function ListPage() {
             </div>
             <div className="topics-grid">
               {topics.map((topic) => (
-                <div key={topic.name} className="topic-card" onClick={() => setSelectedTopic(topic.name)}>
+                <div
+                  key={topic.name}
+                  className="topic-card"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setSelectedTopic(topic.name)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault()
+                      setSelectedTopic(topic.name)
+                    }
+                  }}
+                >
                   <div className="topic-name">{topic.name}</div>
-                  <div className="topic-count">{topic.notes.length} консп.</div>
+                  <div className="topic-count">
+                    {topic.notes.length} {plural(topic.notes.length, 'конспект', 'конспекта', 'конспектов')}
+                  </div>
                   <button
                     type="button"
-                    className="button button-secondary button-small"
+                    className="button button-ghost"
                     onClick={(event) => {
                       event.stopPropagation()
                       void handleDeleteTopic(topic)
@@ -325,7 +351,9 @@ export function ListPage() {
                   </button>
                 </div>
               ))}
-              {topics.length === 0 && <p className="muted">Пока нет тем. Создайте первую.</p>}
+              {topics.length === 0 && (
+                <p className="muted">Пока пусто. Начните с темы — например, «Алгебра» или «История».</p>
+              )}
             </div>
           </>
         ) : (
@@ -343,7 +371,7 @@ export function ListPage() {
                   <span className={`sync-dot ${note.dirty ? 'sync-dot-pending' : 'sync-dot-synced'}`} title={note.dirty ? 'Не отправлено' : 'Синхронизировано'} />
                   <button
                     type="button"
-                    className="button button-secondary button-small"
+                    className="button button-ghost"
                     onClick={(event) => {
                       event.stopPropagation()
                       void handleDeleteNote(note)
@@ -353,7 +381,7 @@ export function ListPage() {
                   </button>
                 </div>
               ))}
-              {selectedNotes.length === 0 && <p className="muted">В этой теме пока нет конспектов.</p>}
+              {selectedNotes.length === 0 && <p className="muted">В теме пока пусто. Создайте первый конспект.</p>}
             </div>
           </>
         )}
