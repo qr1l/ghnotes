@@ -208,6 +208,37 @@ export async function getFileRaw(
   return response.blob()
 }
 
+export interface GitHubCommitListItem {
+  sha: string
+  commit: {
+    message: string
+    author: { name?: string; date?: string } | null
+    committer?: { name?: string; date?: string } | null
+  }
+  author?: { login?: string } | null
+}
+
+// История коммитов, затрагивающих конкретный файл (например, <Тема>/<Конспект>/note.json).
+// Путь передаётся в query, поэтому кириллица и пробелы кодируются URLSearchParams.
+export async function listCommitsForPath(
+  token: string,
+  owner: string,
+  repo: string,
+  branch: string,
+  path: string,
+  perPage = 30
+): Promise<GitHubCommitListItem[]> {
+  const params = new URLSearchParams({
+    path,
+    sha: branch,
+    per_page: String(perPage)
+  })
+  return requestJson<GitHubCommitListItem[]>(
+    `${API_BASE}/repos/${owner}/${repo}/commits?${params.toString()}`,
+    token
+  )
+}
+
 export interface GitHubBlob {
   sha: string
   url: string

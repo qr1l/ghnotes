@@ -8,6 +8,7 @@ import {
   getTree,
   getTreeRecursive,
   GitHubApiError,
+  listCommitsForPath,
   updateRef,
   type GitHubTreeEntry
 } from '../github/api'
@@ -76,6 +77,22 @@ function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Неизвестная ошибка'
 }
 
+// Ошибка «файл на GitHub уже другой»: это не сбой сети и не 422,
+// повторять коммит нельзя — иначе затрём чужие правки.
+class SyncConflictError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'SyncConflictError'
+  }
+}
+
+export interface CommitGuard {
+  /** Путь файла в репозитории, состояние которого проверяем перед коммитом. */
+  path: string
+  /** Ожидаемый sha blob'а; null — файла быть не должно. */
+  expectedSha: string | null
+}
+
 // === Единая очередь записи в GitHub (mutex на цепочке промисов) ===
 // Все операции записи (push, deleteNoteRemote, deleteTopicRemote)
 // выполняются строго по одной.
@@ -101,37 +118,39 @@ const pushingNotes = new Set<string>()
 const pendingPushNotes = new Set<string>()
 
 interface PushOutcome {
-  /** Был ли успешно отправлен коммит. */
-  pushed: boolean
+  /** Результат последней попытки; null — отправлять было нечего. */
+  result: SyncResult | null
   /** Заметку правили, пока шёл push — нужен ещё один. */
   needsRetry: boolean
 }
 
-const NOTHING_TO_PUSH: PushOutcome = { pushed: false, needsRetry: false }
-
 /**
  * Запросить push заметки. Используется ВСЕМИ точками запуска (таймер 10 с, visibilitychange,
- * online, закрытие заметки, кнопка «Синхронизировать»). Гарантирует, что для одной заметки
- * всегда выполняется только один push одновременно.
+ * online, закрытие заметки, кнопка «Синхронизировать», фоновая отправка dirty-заметок).
+ * Гарантирует, что для одной заметки всегда выполняется только один push одновременно.
+ *
+ * Возвращает результат последней попытки, чтобы вызывающий код мог показать статус.
  */
-export function requestPush(notePath: string): void {
-  if (pushingNotes.has(notePath) || pendingPushNotes.has(notePath)) return
+export function requestPush(notePath: string): Promise<SyncResult | null> {
+  if (pushingNotes.has(notePath) || pendingPushNotes.has(notePath)) return Promise.resolve(null)
   pendingPushNotes.add(notePath)
 
   const task = enqueueWrite<PushOutcome>(async () => {
     try {
       // После получения блокировки заново читаем локальную заметку
       const note = await db.notes.get(notePath)
-      if (!note || !note.dirty) return NOTHING_TO_PUSH
+      if (!note || !note.dirty) return { result: null, needsRetry: false }
 
       const settings = loadSettings()
       if (!settings.token) {
-        emitSync({ path: notePath, status: 'no-connection' })
-        return NOTHING_TO_PUSH
+        const result: SyncResult = { status: 'no-connection', message: 'Укажите токен GitHub в настройках' }
+        emitSync({ path: notePath, status: result.status, message: result.message })
+        return { result, needsRetry: false }
       }
       if (!isOnline()) {
-        emitSync({ path: notePath, status: 'offline' })
-        return NOTHING_TO_PUSH
+        const result: SyncResult = { status: 'offline', message: 'Нет подключения к интернету' }
+        emitSync({ path: notePath, status: result.status, message: result.message })
+        return { result, needsRetry: false }
       }
 
       pushingNotes.add(notePath)
@@ -140,28 +159,39 @@ export function requestPush(notePath: string): void {
         const result = await pushNoteInternal(settings, note)
         if (result.status !== 'synced') {
           emitSync({ path: notePath, status: result.status, message: result.message })
-          return NOTHING_TO_PUSH
+          return { result, needsRetry: false }
         }
 
         // После успешного коммита обновляем baseSha и dirty только если заметка не менялась
         const current = await db.notes.get(notePath)
-        if (!current) return { pushed: true, needsRetry: false }
+        if (!current) return { result, needsRetry: false }
 
         if (current.updatedAt !== note.updatedAt) {
           // Пока шёл push, заметку правили. Запоминаем, что именно мы отправили,
           // и просим повторный push: после этого сработает правило
           // «dirty && remote.sha === baseSha → отправить».
           await db.notes.update(notePath, { baseSha: result.sha ?? current.baseSha })
-          return { pushed: true, needsRetry: true }
+          return { result, needsRetry: true }
         }
 
         await db.notes.update(notePath, { baseSha: result.sha ?? null, dirty: false })
+        // Кэш списка держим в согласии с только что отправленной версией:
+        // иначе при следующем открытии заметка выглядит «изменённой на GitHub».
+        if (result.sha) {
+          await db.remoteNotes.put({
+            path: notePath,
+            topic: note.topic,
+            title: note.title,
+            sha: result.sha
+          })
+        }
         emitSync({ path: notePath, status: 'synced' })
-        return { pushed: true, needsRetry: false }
+        return { result, needsRetry: false }
       } catch (error) {
         console.error('[sync] ошибка отправки', error)
-        emitSync({ path: notePath, status: 'error', message: getErrorMessage(error) })
-        return NOTHING_TO_PUSH
+        const result: SyncResult = { status: 'error', message: getErrorMessage(error) }
+        emitSync({ path: notePath, status: result.status, message: result.message })
+        return { result, needsRetry: false }
       } finally {
         pushingNotes.delete(notePath)
       }
@@ -172,13 +202,48 @@ export function requestPush(notePath: string): void {
 
   // Отложенные удаления и повторный push запускаем ПОСЛЕ завершения задачи:
   // изнутри очереди это привело бы к взаимному ожиданию.
-  void task.then(
+  return task.then(
     async (outcome) => {
-      if (outcome.pushed) await processPendingDeletes(loadSettings())
-      if (outcome.needsRetry) requestPush(notePath)
+      try {
+        if (outcome.result?.status === 'synced') await processPendingDeletes(loadSettings())
+        if (outcome.needsRetry) return await requestPush(notePath)
+        return outcome.result
+      } catch (error) {
+        console.error('[sync] ошибка после отправки', error)
+        return outcome.result
+      }
     },
-    () => undefined
+    () => null
   )
+}
+
+/**
+ * Отправить все заметки с неотправленными правками.
+ * Страховка от «потерянных» push: если отправка не удалась (сеть, 422, вкладку закрыли),
+ * заметка остаётся dirty и уедет при следующей синхронизации списка.
+ */
+export interface PushAllResult {
+  failed: number
+  message?: string
+}
+
+export async function pushAllDirty(settings: Settings): Promise<PushAllResult> {
+  const summary: PushAllResult = { failed: 0 }
+  if (!settings.token || !isOnline()) return summary
+
+  const dirty = await db.notes.filter((note) => note.dirty).toArray()
+  for (const note of dirty) {
+    // Заметка уже удаляется — отправлять её не нужно.
+    if (await db.pendingDeletes.get(note.path)) continue
+
+    const result = await requestPush(note.path)
+    if (result && result.status !== 'synced' && result.status !== 'pending') {
+      summary.failed += 1
+      summary.message ??= result.message
+    }
+  }
+
+  return summary
 }
 
 // Внутренняя функция push (без очереди) — используется только через requestPush
@@ -214,7 +279,12 @@ async function pushNoteInternal(
     return { status: 'error', message: getErrorMessage(error) }
   }
 
-  const result = await commitFiles(settings, `Update ${path}`, entries)
+  // Guard: не перезаписываем note.json, если на GitHub уже другая версия
+  // (например, её отправили с телефона, пока здесь не обновился список).
+  const result = await commitFiles(settings, `Update ${path}`, entries, {
+    path: `${path}/note.json`,
+    expectedSha: note.baseSha
+  })
   if (result.status !== 'synced') return result
 
   // Картинки, которые уехали в этом коммите, больше не нужно отправлять повторно.
@@ -232,7 +302,8 @@ async function pushNoteInternal(
 export async function commitFiles(
   settings: Settings,
   message: string,
-  entries: GitHubTreeEntry[]
+  entries: GitHubTreeEntry[],
+  guard?: CommitGuard
 ): Promise<SyncResult> {
   if (!isOnline()) {
     return { status: 'offline', message: 'Нет подключения к интернету' }
@@ -242,6 +313,25 @@ export async function commitFiles(
 
   const executeCommit = async (): Promise<string> => {
     const head = await getHeadTreeSha(settings)
+
+    // Проверка «файл не изменился с момента, когда мы его читали».
+    // Выполняется на каждой попытке: после 422 HEAD уже другой.
+    if (guard) {
+      const headTree = await getTreeRecursive(token, owner, repo, head.treeSha)
+      const found = headTree.tree.find(
+        (entry) => entry.type === 'blob' && entry.path === guard.path
+      )
+      // Если дерево усечено и файла в нём нет, проверить нельзя — не блокируем отправку.
+      if (!headTree.truncated || found) {
+        const actualSha = found?.sha ?? null
+        if (actualSha !== guard.expectedSha) {
+          throw new SyncConflictError(
+            'Конспект изменён на другом устройстве. Обновите список и откройте конспект заново, чтобы не потерять чужие правки.'
+          )
+        }
+      }
+    }
+
     const newTree = await createTree(token, owner, repo, head.treeSha, entries)
     const commit = await createCommit(token, owner, repo, message, newTree.sha, [head.headSha])
     return commit.sha
@@ -271,6 +361,173 @@ async function getHeadTreeSha(settings: Settings): Promise<{ headSha: string; tr
   const headSha = await getBranchHead(token, owner, repo, branch)
   const headCommit = await getCommit(token, owner, repo, headSha)
   return { headSha, treeSha: headCommit.tree.sha }
+}
+
+/**
+ * SHA файла <Тема>/<Конспект>/note.json в текущем HEAD ветки.
+ * Идём по дереву по уровням, чтобы не тянуть весь репозиторий.
+ */
+async function getRemoteNoteSha(
+  settings: Settings,
+  topic: string,
+  title: string
+): Promise<string | null> {
+  const { token, owner, repo } = settings
+  let treeSha = (await getHeadTreeSha(settings)).treeSha
+
+  for (const segment of [topic, title]) {
+    const level = await getTree(token, owner, repo, treeSha)
+    const node = level.tree.find((entry) => entry.type === 'tree' && entry.path === segment)
+    if (!node) return null
+    treeSha = node.sha
+  }
+
+  const level = await getTree(token, owner, repo, treeSha)
+  return level.tree.find((entry) => entry.type === 'blob' && entry.path === 'note.json')?.sha ?? null
+}
+
+// === История версий конспекта ===
+
+export interface NoteVersion {
+  sha: string
+  message: string
+  date: string
+  author: string
+}
+
+/** Коммиты, затрагивавшие note.json этого конспекта (свежие сверху). */
+export async function fetchNoteHistory(
+  settings: Settings,
+  topic: string,
+  title: string,
+  limit = 30
+): Promise<NoteVersion[]> {
+  const { token, owner, repo, branch } = settings
+  const commits = await listCommitsForPath(
+    token,
+    owner,
+    repo,
+    branch,
+    `${topic}/${title}/note.json`,
+    limit
+  )
+
+  return commits.map((item) => ({
+    sha: item.sha,
+    message: item.commit.message.split('\n')[0] ?? '',
+    date: item.commit.author?.date ?? item.commit.committer?.date ?? '',
+    author: item.commit.author?.name ?? item.author?.login ?? ''
+  }))
+}
+
+/**
+ * Вернуть конспект к выбранному коммиту.
+ *
+ * История не переписывается: содержимое старой версии записывается локально
+ * как новая правка (dirty) и уходит обычным push новым коммитом сверху.
+ * Так откат не ломает ветку и не требует force-push.
+ */
+export async function restoreNoteVersion(
+  settings: Settings,
+  topic: string,
+  title: string,
+  commitSha: string
+): Promise<{ result: SyncResult; data: NoteRecord['data'] | null }> {
+  const { token, owner, repo } = settings
+  const path = `${topic}/${title}`
+
+  let text: string
+  try {
+    const blob = await getFileRaw(token, owner, repo, commitSha, `${path}/note.json`)
+    text = await blob.text()
+  } catch (error) {
+    return { result: { status: 'error', message: getErrorMessage(error) }, data: null }
+  }
+
+  let data: NoteRecord['data']
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (!isNoteData(parsed)) {
+      return {
+        result: { status: 'error', message: 'В выбранной версии повреждён note.json' },
+        data: null
+      }
+    }
+    data = parsed
+  } catch {
+    return {
+      result: { status: 'error', message: 'В выбранной версии повреждён note.json' },
+      data: null
+    }
+  }
+
+  // Картинки, на которые ссылается старая версия, могут отсутствовать локально.
+  await downloadAssetsAtCommit(settings, topic, title, commitSha, data.snapshot)
+
+  const existing = await db.notes.get(path)
+
+  // baseSha = текущая версия на GitHub, иначе push посчитает это конфликтом.
+  // Если определить не удалось, остаётся прежний baseSha как лучшая догадка.
+  let baseSha: string | null = existing?.baseSha ?? null
+  try {
+    baseSha = await getRemoteNoteSha(settings, topic, title)
+  } catch (error) {
+    console.error('[sync] не удалось определить текущую версию конспекта', error)
+  }
+
+  const now = new Date().toISOString()
+  if (existing) {
+    await db.notes.update(path, { data, baseSha, dirty: true, updatedAt: now })
+  } else {
+    await db.notes.add({
+      path,
+      topic,
+      title,
+      data,
+      session: {},
+      baseSha,
+      dirty: true,
+      updatedAt: now
+    })
+  }
+
+  const result = await requestPush(path)
+  return {
+    result: result ?? { status: 'pending', message: 'Отправка уже выполняется' },
+    data
+  }
+}
+
+async function downloadAssetsAtCommit(
+  settings: Settings,
+  topic: string,
+  title: string,
+  commitSha: string,
+  snapshot: unknown
+): Promise<void> {
+  const { token, owner, repo } = settings
+
+  for (const name of collectAssetNames(snapshot)) {
+    if (await db.assets.get(name)) continue
+    try {
+      const blob = await getFileRaw(token, owner, repo, commitSha, `${topic}/${title}/assets/${name}`)
+      // pushed: false — при отправке восстановленной версии картинка
+      // доедет до актуальной ветки, если её там уже нет.
+      await db.assets.put({ name, blob, pushed: false })
+    } catch (error) {
+      console.error('[sync] не удалось скачать картинку из старой версии', error)
+    }
+  }
+}
+
+function isNoteData(value: unknown): value is NoteRecord['data'] {
+  if (!value || typeof value !== 'object') return false
+  const data = value as Record<string, unknown>
+  return (
+    typeof data.title === 'string' &&
+    data.snapshot !== null &&
+    typeof data.snapshot === 'object'
+  )
 }
 
 // Получить список конспектов и картинок из GitHub (getTreeRecursive по корню ветки).

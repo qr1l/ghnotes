@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { db, type NoteRecord } from '../storage/db'
 import { buildNotePath, navigate } from '../router'
 import { buildSignature } from '../version'
@@ -9,6 +9,7 @@ import {
   deleteTopicRemote,
   fetchRemoteList,
   processPendingDeletes,
+  pushAllDirty,
   subscribeSync,
   type SyncStatus
 } from '../storage/sync'
@@ -37,6 +38,19 @@ function plural(count: number, one: string, few: string, many: string): string {
   if (mod10 === 1 && mod100 !== 11) return one
   if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few
   return many
+}
+
+function pushFailureMessage(failed: number, message?: string): string {
+  const base = `${failed} ${plural(failed, 'конспект не отправлен', 'конспекта не отправлено', 'конспектов не отправлено')}`
+  return message ? `${base}: ${message}` : base
+}
+
+// Заготовка конспекта, который есть на GitHub, но ещё не скачан:
+// пустой снимок, нет локальных правок и нет baseSha.
+function isRemoteOnlyNote(note: NoteRecord): boolean {
+  if (note.dirty || note.baseSha !== null) return false
+  const snapshot = note.data.snapshot as { store?: Record<string, unknown> } | null
+  return !snapshot?.store || Object.keys(snapshot.store).length === 0
 }
 
 type DialogState =
@@ -86,28 +100,25 @@ export function ListPage() {
     setTopicNames(Array.from(names).sort((a, b) => a.localeCompare(b, 'ru')))
   }, [])
 
-  // Загрузка списка из GitHub при монтировании и при появлении сети.
-  useEffect(() => {
-    void refresh()
+  const listRun = useRef<Promise<void> | null>(null)
+
+  // Загрузка списка из GitHub: без кэша, с обновлением Dexie и сверкой локальных заметок.
+  const loadRemoteList = useCallback((options?: { silent?: boolean }): Promise<void> => {
+    if (listRun.current) return listRun.current
 
     const settings = loadSettings()
     if (!settings.token) {
       setSyncStatus('no-connection')
-      return
+      return Promise.resolve()
     }
-
-    // При старте пробуем выполнить отложенные удаления
-    if (navigator.onLine) {
-      void processPendingDeletes(loadSettings())
-    }
-
     if (!navigator.onLine) {
       setSyncStatus('offline')
-      return
+      return Promise.resolve()
     }
 
-    setSyncStatus('syncing')
-    void (async () => {
+    if (!options?.silent) setSyncStatus('syncing')
+
+    const run = (async () => {
       try {
         const remote = await fetchRemoteList(settings)
         await cacheRemoteList(remote.notes, remote.assets)
@@ -148,8 +159,12 @@ export function ListPage() {
           }
         }
 
-        // Темы без конспектов на GitHub не удаляем (они только локальные)
-        // Но если тема есть локально и удалена на GitHub — оставляем (GitHub не хранит пустые папки)
+        // Диагностика без токена: видно, что именно вернул GitHub и сколько заметок локально.
+        const localCount = await db.notes.count()
+        console.info(
+          `[sync] list: repo=${settings.owner}/${settings.repo} branch=${settings.branch} ` +
+          `remoteNotes=${remote.notes.length} topics=${remote.topics.length} local=${localCount}`
+        )
 
         setTruncatedWarning(remote.truncated)
         setSyncStatus('synced')
@@ -159,16 +174,84 @@ export function ListPage() {
         console.error('[sync] не удалось загрузить список', error)
         setSyncStatus('error')
         setSyncError(error instanceof Error ? error.message : 'Ошибка GitHub')
+      } finally {
+        listRun.current = null
       }
     })()
 
-    // При появлении сети — повторить синхронизацию
-    const onOnline = () => {
-      void processPendingDeletes(settings).then(() => refresh())
-    }
-    window.addEventListener('online', onOnline)
-    return () => window.removeEventListener('online', onOnline)
+    listRun.current = run
+    return run
   }, [refresh])
+
+  // Отложенные удаления → dirty-заметки → свежий список.
+  // Ошибки отправки не затираются успешной загрузкой списка.
+  const backgroundSync = useCallback(async (options?: { silent?: boolean }) => {
+    try {
+      const settings = loadSettings()
+      await processPendingDeletes(settings)
+      const summary = await pushAllDirty(settings)
+      await loadRemoteList(options)
+
+      if (summary.failed > 0) {
+        setSyncStatus('error')
+        setSyncError(pushFailureMessage(summary.failed, summary.message))
+      }
+    } catch (error) {
+      console.error('[sync] ошибка фоновой синхронизации', error)
+      setSyncStatus('error')
+      setSyncError(error instanceof Error ? error.message : 'Ошибка синхронизации')
+    }
+  }, [loadRemoteList])
+
+  // Полная синхронизация по кнопке.
+  const syncNow = useCallback(async () => {
+    const settings = loadSettings()
+    if (!settings.token) {
+      setSyncStatus('no-connection')
+      return
+    }
+    if (!navigator.onLine) {
+      setSyncStatus('offline')
+      return
+    }
+
+    setSyncStatus('syncing')
+    setSyncError(null)
+    await backgroundSync({ silent: true })
+  }, [backgroundSync])
+
+  // Свежий список: при открытии, при возврате на вкладку, при появлении сети
+  // и раз в минуту, пока список открыт. Кэш remoteNotes — только офлайн-запас.
+  useEffect(() => {
+    void refresh()
+
+    const settings = loadSettings()
+    if (!settings.token) {
+      setSyncStatus('no-connection')
+      return
+    }
+
+    void backgroundSync()
+
+    const onOnline = () => {
+      void backgroundSync()
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void loadRemoteList({ silent: true })
+    }
+
+    window.addEventListener('online', onOnline)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void backgroundSync({ silent: true })
+    }, 60_000)
+
+    return () => {
+      window.removeEventListener('online', onOnline)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.clearInterval(interval)
+    }
+  }, [backgroundSync, loadRemoteList, refresh])
 
   const topics = useMemo<TopicWithNotes[]>(() => {
     const map = new Map<string, NoteRecord[]>()
@@ -301,6 +384,14 @@ export function ListPage() {
            syncStatus === 'error' ? 'Ошибка' :
            syncStatus === 'pending' ? 'Не отправлено' : ''}
         </span>
+        <button
+          type="button"
+          className="button button-secondary"
+          onClick={() => void syncNow()}
+          disabled={syncStatus === 'syncing'}
+        >
+          {syncStatus === 'syncing' ? 'Синхронизируется…' : 'Синхронизировать сейчас'}
+        </button>
         <button type="button" className="button button-secondary" onClick={() => navigate('/settings')}>
           Настройки
         </button>
@@ -367,6 +458,7 @@ export function ListPage() {
               {selectedNotes.map((note) => (
                 <div key={note.path} className="note-row" onClick={() => openNote(note)}>
                   <div className="note-title">{note.title}</div>
+                  {isRemoteOnlyNote(note) && <span className="note-badge">не скачано</span>}
                   <div className="note-date">{new Date(note.updatedAt).toLocaleDateString('ru-RU')}</div>
                   <span className={`sync-dot ${note.dirty ? 'sync-dot-pending' : 'sync-dot-synced'}`} title={note.dirty ? 'Не отправлено' : 'Синхронизировано'} />
                   <button

@@ -459,6 +459,21 @@ body {
   white-space: nowrap;
 }
 
+/* Пометка «не скачано»: конспект есть на GitHub, но ещё не открывался здесь. */
+.note-badge {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border: 1px solid var(--rule-strong);
+  border-radius: 3px;
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
 /* Настройки */
 
 .settings-body {
@@ -761,6 +776,64 @@ body {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
+}
+
+/* История версий конспекта */
+
+.modal-wide {
+  max-width: 560px;
+}
+
+.history-hint {
+  margin: -8px 0 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 50vh;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  border-top: 1px solid var(--rule);
+  list-style: none;
+}
+
+.history-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 2px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.history-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  color: var(--ink-muted);
+}
+
+.history-current {
+  padding: 1px 5px;
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  text-transform: uppercase;
+}
+
+.history-message {
+  font-size: 14px;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.history-row .button {
+  align-self: flex-start;
 }
 
 /* Холст */

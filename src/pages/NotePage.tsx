@@ -5,7 +5,15 @@ import { db } from '../storage/db'
 import { assetStore } from '../storage/assets'
 import { navigate } from '../router'
 import { loadSettings } from '../settings'
-import { requestPush, subscribeSync, syncOnOpen, type SyncStatus } from '../storage/sync'
+import {
+  fetchNoteHistory,
+  requestPush,
+  restoreNoteVersion,
+  subscribeSync,
+  syncOnOpen,
+  type NoteVersion,
+  type SyncStatus
+} from '../storage/sync'
 import { ASSET_PREFIX, LEGACY_ASSET_PREFIX, isAssetRecord } from '../storage/asset-ref'
 import { loadThemeMode } from '../theme'
 
@@ -70,6 +78,12 @@ function migrateSnapshotDocument(document: unknown): unknown {
   return { ...d, store: migrated }
 }
 
+function formatVersionDate(value: string): string {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return date.toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' })
+}
+
 function statusLabel(status: SyncStatus): string {
   switch (status) {
     case 'synced': return 'Синхронизировано'
@@ -90,6 +104,10 @@ export function NotePage({ topic, note }: NotePageProps) {
   const [loadError, setLoadError] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [conflictMessage, setConflictMessage] = useState<string | null>(null)
+  const [historyOpen, setHistoryOpen] = useState(false)
+  const [history, setHistory] = useState<NoteVersion[] | null>(null)
+  const [historyError, setHistoryError] = useState<string | null>(null)
+  const [restoringSha, setRestoringSha] = useState<string | null>(null)
   const saveTimeout = useRef<number | undefined>(undefined)
   const pushTimeout = useRef<number | undefined>(undefined)
   const editorRef = useRef<TldrawEditor | null>(null)
@@ -289,6 +307,80 @@ export function NotePage({ topic, note }: NotePageProps) {
     saveAndPush()
   }
 
+  // История версий: список коммитов, затрагивавших note.json этого конспекта.
+  const openHistory = () => {
+    setHistoryOpen(true)
+    setHistory(null)
+    setHistoryError(null)
+
+    const settings = loadSettings()
+    if (!settings.token) {
+      setHistoryError('Укажите токен GitHub в настройках')
+      return
+    }
+    if (!navigator.onLine) {
+      setHistoryError('Нет подключения к интернету')
+      return
+    }
+
+    void fetchNoteHistory(settings, topic, note)
+      .then((versions) => setHistory(versions))
+      .catch((error) => {
+        setHistoryError(error instanceof Error ? error.message : 'Не удалось загрузить историю')
+      })
+  }
+
+  // Откат к выбранной версии: содержимое старого коммита записывается локально
+  // и уходит новым коммитом сверху (история не переписывается).
+  const handleRestore = async (version: NoteVersion) => {
+    const confirmed = window.confirm(
+      `Восстановить версию от ${formatVersionDate(version.date)}?\n\n` +
+      'Текущее содержимое конспекта будет заменено. Старые версии останутся в истории.'
+    )
+    if (!confirmed) return
+
+    // Пока идёт восстановление, автосохранение не должно перезаписать его старым холстом.
+    window.clearTimeout(saveTimeout.current)
+    window.clearTimeout(pushTimeout.current)
+    pendingSave.current = false
+
+    setRestoringSha(version.sha)
+    setHistoryError(null)
+
+    try {
+      const settings = loadSettings()
+      const { result, data } = await restoreNoteVersion(settings, topic, note, version.sha)
+      if (!data) {
+        setHistoryError(result.message ?? 'Не удалось восстановить версию')
+        return
+      }
+
+      if (isValidDocumentSnapshot(data.snapshot)) {
+        const restored = migrateSnapshotDocument(data.snapshot)
+        const editor = editorRef.current
+        if (editor) {
+          // Камеру оставляем текущую, содержимое — из выбранной версии.
+          try {
+            const session = editor.getSnapshot().session
+            editor.loadSnapshot({ document: restored, session } as never)
+          } catch (error) {
+            console.error('[tldraw] не удалось показать восстановленную версию', error)
+          }
+        }
+        setInitialSnapshot({ document: restored })
+      }
+
+      setNotice(
+        result.status === 'synced'
+          ? `Восстановлена версия ${version.sha.slice(0, 7)}`
+          : `Версия восстановлена локально, но не отправлена: ${result.message ?? 'нет связи'}`
+      )
+      setHistoryOpen(false)
+    } finally {
+      setRestoringSha(null)
+    }
+  }
+
   return (
     <div className="page note-page">
       <header className="topbar">
@@ -301,6 +393,9 @@ export function NotePage({ topic, note }: NotePageProps) {
         </div>
         <button type="button" className="button button-secondary" onClick={doSync}>
           Синхронизировать
+        </button>
+        <button type="button" className="button button-secondary" onClick={openHistory}>
+          История
         </button>
         <span
           className={`sync-indicator sync-${syncStatus === 'syncing' ? 'syncing' : syncStatus === 'synced' ? 'saved' : syncStatus === 'offline' ? 'offline' : syncStatus === 'error' ? 'error' : syncStatus === 'pending' ? 'pending' : 'no-connection'}`}
@@ -340,6 +435,62 @@ export function NotePage({ topic, note }: NotePageProps) {
           {conflictMessage && <div className="load-error-warning">{conflictMessage}</div>}
         </div>
       </div>
+
+      {historyOpen && (
+        <div
+          className="modal-overlay"
+          onClick={() => {
+            if (!restoringSha) setHistoryOpen(false)
+          }}
+        >
+          <div className="modal modal-wide" onClick={(event) => event.stopPropagation()}>
+            <h2>История изменений</h2>
+            <p className="history-hint">
+              Восстановление создаёт новый коммит — прошлые версии остаются в истории.
+            </p>
+
+            {historyError && <div className="load-error-warning">{historyError}</div>}
+            {!history && !historyError && <p className="muted">Загрузка…</p>}
+            {history && history.length === 0 && (
+              <p className="muted">Для этого конспекта коммитов пока нет.</p>
+            )}
+
+            {history && history.length > 0 && (
+              <ul className="history-list">
+                {history.map((version, index) => (
+                  <li key={version.sha} className="history-row">
+                    <div className="history-meta">
+                      <span className="history-date">{formatVersionDate(version.date)}</span>
+                      <span className="history-sha">{version.sha.slice(0, 7)}</span>
+                      {index === 0 && <span className="history-current">текущая</span>}
+                    </div>
+                    <div className="history-message">{version.message || 'Без сообщения'}</div>
+                    <button
+                      type="button"
+                      className="button button-secondary button-small"
+                      disabled={restoringSha !== null || index === 0}
+                      onClick={() => void handleRestore(version)}
+                    >
+                      {restoringSha === version.sha ? 'Восстанавливаю…' : 'Восстановить'}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="button button-secondary"
+                disabled={restoringSha !== null}
+                onClick={() => setHistoryOpen(false)}
+              >
+                Закрыть
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
